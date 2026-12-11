@@ -30,11 +30,15 @@ inline unsigned hardwareIdentity(unsigned vk,unsigned scan,bool extended) {
     // Retain VK as well: vendor keys and Pause/Num Lock can share scan codes.
     return (scan&0xffffu)|(extended ? 0x10000u : 0u)|(normalizeKey(vk,scan,extended)<<18);
 }
+// Pause hooks as scan 0x45 non-extended, which SendInput treats as Num Lock; replay Pause by VK.
+inline bool replayByScan(unsigned vk,unsigned scan) { return scan && scan<=0xff && vk!=19; }
 class KeyTracker {
     std::map<unsigned,unsigned> held_;
 public:
     void reset() { held_.clear(); }
     unsigned event(unsigned vk,unsigned scan,bool extended,bool down) {
+        // Shift has no extended variant; Num Lock's fake Shifts (E0 2A/E0 AA) are the same physical key.
+        if(vk==0x10 || vk==0xA0 || vk==0xA1) extended=false;
         unsigned id=hardwareIdentity(vk,scan,extended),key=physicalKey(vk,scan,extended);
         auto found=held_.find(id);
         if(!down && found==held_.end() && scan!=0) {
@@ -118,7 +122,8 @@ inline unsigned recordingKey(unsigned key,bool exactModifiers,bool physicalPosit
     unsigned vk=virtualKey(key),g=generic(vk);
     bool modifier=g==Ctrl || g==Shift || g==Alt || g==Win;
     // Pause/PrintScreen have special make sequences; their named identities are safer.
-    if(physicalPositions && (exactModifiers || !modifier) && isActual(key) && scanCode(key)!=0 && vk!=19 && vk!=44)
+    // VKs outside VK08..VKFE have no parseable name; their scan code is the only savable identity.
+    if((physicalPositions || vk<8 || vk==0xFF) && (exactModifiers || !modifier) && isActual(key) && scanCode(key)!=0 && vk!=19 && vk!=44)
         return scanKey(scanCode(key),extendedKey(key));
     if(modifier) return exactModifiers ? vk : g;
     return vk;
@@ -132,7 +137,12 @@ public:
         if(down) held_.insert(key);else held_.erase(key);
         if(down && !repeat) {
             peak_.clear();
-            for(auto k:held_) peak_.insert(recordingKey(k,exactModifiers,physicalPositions));
+            for(auto k:held_) {
+                unsigned r=recordingKey(k,exactModifiers,physicalPositions);
+                // Both sides of one modifier held: keep sides, or "Shift" fires on the first Shift alone.
+                for(auto o:held_) if(o!=k && recordingKey(o,exactModifiers,physicalPositions)==r) r=recordingKey(k,true,physicalPositions);
+                peak_.insert(r);
+            }
         }
         if(!down && !peak_.empty()) {
             auto chord=std::move(peak_);peak_.clear();return chord;
@@ -199,7 +209,7 @@ inline unsigned parseKey(std::string s) {
     if(s.size()==4 && s.substr(0,3)=="NUM" && s[3]>='0' && s[3]<='9') return 96+s[3]-'0';
     if(s.size()==4 && s.substr(0,2)=="VK" && s.find_first_not_of("0123456789ABCDEF",2)==std::string::npos) {
         auto k=static_cast<unsigned>(std::stoul(s.substr(2),nullptr,16));
-        if(k>=8 && k<=254) return k;
+        if(k>=7 && k<=255) return k; // 0x07 and 0xFF come from real keyboards (Fn/OEM keys)
     }
     throw std::runtime_error("Unknown key: "+s+". Use a key name or VKxx (hex).");
 }
@@ -277,8 +287,8 @@ inline bool keyPredicatesOverlap(unsigned a,unsigned b) {
         unsigned code=scanCode(sc),known=normalizeKey(0,code,extendedKey(sc));
         if(code==0x1D) known=extendedKey(sc) ? 0xA3 : 0xA2;
         if(code==0x38) known=extendedKey(sc) ? 0xA5 : 0xA4;
-        if(code==0x2A && !extendedKey(sc)) known=0xA0;
-        if(code==0x36 && !extendedKey(sc)) known=0xA1;
+        if(code==0x2A) known=0xA0; // normalizeKey ignores E0 on shifts
+        if(code==0x36) known=0xA1;
         if(code==0x1C) known=extendedKey(sc) ? NumEnter : MainEnter;
         if(code==0x5B && extendedKey(sc)) known=0x5B;
         if(code==0x5C && extendedKey(sc)) known=0x5C;
@@ -292,8 +302,6 @@ inline bool keyPredicatesOverlap(unsigned a,unsigned b) {
 // Reject competing completed chords and sequence prefixes before they become active.
 inline bool ambiguous(const Sequence& a,const Sequence& b) {
     for(size_t i=0;i<std::min(a.size(),b.size());++i) {
-        Keys left=a[i],right=b[i];
-        for(auto key:a[i]) if(b[i].count(key)) { left.erase(key);right.erase(key); }
         auto canBePrefix=[](const Keys& x,const Keys& y) {
             for(auto k:x) {
                 bool possible=false;
@@ -302,13 +310,15 @@ inline bool ambiguous(const Sequence& a,const Sequence& b) {
             }
             return true;
         };
-        bool overlap=canBePrefix(left,right) || canBePrefix(right,left);
+        // Shared keys stay: a scan key can overlap the other rule's VK key (Ctrl+SC01D vs Ctrl+SCE01D).
+        bool overlap=canBePrefix(a[i],b[i]) || canBePrefix(b[i],a[i]);
         if(!overlap) return false;
         if(a[i]!=b[i]) return true;
     }
     return true;
 }
-enum class Kind { Pass, Hold, Replay, Fire };
+// Restart: replay the buffered input, then hold this event as the start of a new gesture.
+enum class Kind { Pass, Hold, Replay, Fire, Restart };
 struct Decision { Kind kind=Kind::Pass; int target=0; };
 class Engine {
     struct Candidate { size_t rule,step=0; };
@@ -331,8 +341,14 @@ public:
         bool wasEmpty=physical.empty(),repeat=down && physical.count(key);
         if(down) physical.insert(key);else physical.erase(key);
         if(!enabled) return {};
+        auto abandon=[&]()->Decision {
+            reset();
+            // A fresh press after a full release may start its own shortcut.
+            if(down && wasEmpty) { physical.erase(key); if(event(key,true,now).kind==Kind::Hold) return {Kind::Restart}; }
+            return {Kind::Replay};
+        };
         bool expired=active_ && now>=deadline_;
-        if(expired) { reset();return {Kind::Replay}; }
+        if(expired) return abandon();
         if(!active_) {
             if(!down || !wasEmpty) return {};
             candidates_.clear();
@@ -359,7 +375,7 @@ public:
                 } else if(subset(physical,rule.sequence[c.step])) next.push_back(c);
             }
             candidates_=std::move(next);
-            if(candidates_.empty()) { reset();return {Kind::Replay}; }
+            if(candidates_.empty()) return abandon();
         }
         if(!down && physical.empty()) {
             bool anyProgress=false;

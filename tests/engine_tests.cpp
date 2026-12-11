@@ -5,6 +5,8 @@
 #include <iostream>
 using namespace ps;
 int main() {
+    assert(replayByScan(0x90,0x45) && replayByScan('A',0x1E) && !replayByScan(0xA2,0x21D));
+    assert(!replayByScan(19,0x45)); // Pause's hook scan 0x45 replays as Num Lock
     assert(format(parse(" control + shift + p, F24 "))=="Shift+Ctrl+P, F24");
     assert(parse("A+B")[0].size()==2);
     assert(parse("LCtrl+RCtrl+Num0")[0].size()==3);
@@ -37,6 +39,16 @@ int main() {
     step('P',true,Kind::Hold);step('P',false,Kind::Fire);
     e.rules={{parse("A"),0,true}};
     step('A',true,Kind::Hold);step('Z',true,Kind::Replay);step('A',false,Kind::Pass);step('Z',false,Kind::Pass);
+    // A fresh press that abandons a sequence must still be able to start its own shortcut.
+    e.rules={{parse("Ctrl+K, Ctrl+C"),1,true},{parse("F10"),2,true}};
+    step(0xA2,true,Kind::Hold);step('K',true,Kind::Hold);step('K',false,Kind::Hold);step(0xA2,false,Kind::Hold);
+    assert(e.event(121,true,++t).kind==Kind::Restart);
+    {auto f=e.event(121,false,++t);assert(f.kind==Kind::Fire && f.target==2);}
+    step(0xA2,true,Kind::Hold);step('K',true,Kind::Hold);step('K',false,Kind::Hold);step(0xA2,false,Kind::Hold);
+    t+=5000; // expired without a timer tick
+    assert(e.event(121,true,++t).kind==Kind::Restart);
+    {auto f=e.event(121,false,++t);assert(f.kind==Kind::Fire && f.target==2);}
+    e.rules={{parse("A"),0,true}};
     e.enabled=false;step('A',true,Kind::Pass);step('A',false,Kind::Pass);
     // Never swallow an up event if its down event was passed before recognition.
     e.enabled=true;e.rules={{parse("Ctrl+P"),0,true}};
@@ -125,6 +137,15 @@ int main() {
     assert(matches({rc},parse("RCtrl")[0]) && !matches({lc},parse("RCtrl")[0]));
     assert(!matches({lc},parse("Ctrl+SC01D")[0])); // one event cannot count as two keys
     assert(matches({lc,rc},parse("Ctrl+SCE01D")[0]));
+    // Both rules match the same LCtrl+RCtrl press, so they must conflict.
+    assert(matches({lc,rc},parse("Ctrl+SC01D")[0]) && matches({lc,rc},parse("Ctrl+SCE01D")[0]));
+    assert(ambiguous(parse("Ctrl+SC01D"),parse("Ctrl+SCE01D")));
+    // The LL hook can report Right Shift (and fake shifts) with the extended flag.
+    unsigned rsx=physicalKey(0x10,0x36,true);
+    assert(matches({rsx,'P'},parse("RShift+P")[0]) && matches({rsx,'P'},parse("SCE036+P")[0]));
+    assert(matches({rsx},parse("RShift")[0]) && matches({rsx},parse("SCE036")[0]));
+    assert(ambiguous(parse("RShift"),parse("SCE036")));
+    assert(ambiguous(parse("LShift"),parse("SCE02A")));
     assert(recordingKey(rc,true,true)==scanKey(0x1D,true));
     assert(recordingKey(rc,false,true)==Ctrl);
     assert(matches({physicalKey(13,0x1C,false)},parse("MainEnter")[0]));
@@ -164,6 +185,14 @@ int main() {
     assert(tracker.event(181,0x100,false,false)==secondVendor);
     unsigned beforeLayoutChange=tracker.event('A',0x1E,false,true);
     assert(tracker.event('Q',0x1E,false,false)==beforeLayoutChange);
+    {
+        // Num Lock on + Shift + keypad: Windows wraps the keypad key in fake Shift up/down (E0 AA / E0 2A).
+        KeyTracker fake;Keys held;
+        auto press=[&](unsigned vk,unsigned sc,bool ext,bool d) { unsigned k=fake.event(vk,sc,ext,d);if(d) held.insert(k);else held.erase(k); };
+        press(0xA0,0x2A,false,true);press(0xA0,0x2A,true,false);press(36,0x47,false,true);
+        press(36,0x47,false,false);press(0xA0,0x2A,true,true);press(0xA0,0x2A,false,false);
+        assert(held.empty());
+    }
     assert(normalizeKey(175,0x47,false)==175); // vendor/media VK must not become keypad 7
     // An unset preference resolves to On/Off only for a known Windows default.
     assert(windowsCaptureDefault(10,0,19045,std::nullopt,true)==std::optional<bool>{false});
@@ -207,10 +236,45 @@ int main() {
         const auto emitted=dispatch.event(121,false,2);
         assert(emitted.kind==Kind::Fire && emitted.target==target);
     }
+    // Partial SendInput: release only keys still down, innermost first, so Print Screen
+    // never comes up alone (as plain Print Screen) or twice.
+    for(int target=1;target<5;++target) {
+        const auto strokes=outputStrokes(target);
+        const auto afterTwo=releaseStrokes(strokes,2);
+        assert(afterTwo.size()==2 && afterTwo[0].key==0x2C && afterTwo[1].key==modifiers[target]);
+        assert(!afterTwo[0].down && afterTwo[0].extended && afterTwo[1].extended==(target==2));
+        const auto afterThree=releaseStrokes(strokes,3);
+        assert(afterThree.size()==1 && afterThree[0].key==modifiers[target] && !afterThree[0].down);
+        assert(releaseStrokes(strokes,0).empty() && releaseStrokes(strokes,4).empty());
+    }
+    assert(releaseStrokes(outputStrokes(0),2).empty());
     for(int invalid:{-1,5,100}) {
         assert(!validOutput(invalid));
         bool rejected=false;try { outputStrokes(invalid); } catch(const std::invalid_argument&) { rejected=true; }
         assert(rejected);
+    }
+    // Recording a gesture and replaying the same events must parse back and fire.
+    auto roundTrip=[](const std::vector<std::pair<unsigned,bool>>& events,bool exact,bool positions) {
+        Recorder rec;Sequence seq;
+        for(auto ev:events) if(auto chord=rec.event(ev.first,ev.second,exact,positions)) seq.push_back(*chord);
+        Engine engine;engine.rules={{parse(format(seq)),1,true}};
+        Decision last;uint64_t now=0;
+        for(auto ev:events) last=engine.event(ev.first,ev.second,++now);
+        return last.kind==Kind::Fire;
+    };
+    unsigned ls=physicalKey(0x10,0x2A,false),rs=physicalKey(0x10,0x36,false);
+    for(bool positions:{false,true}) for(bool exact:{false,true}) {
+        assert(roundTrip({{lc,true},{physicalKey('A',0x1E,false),true},{physicalKey('A',0x1E,false),false},{lc,false}},exact,positions));
+        // Both sides of one modifier held together must not collapse into a single generic key.
+        assert(roundTrip({{ls,true},{rs,true},{rs,false},{ls,false}},exact,positions));
+        // A key without a usable VK (0xFF) must still be savable from its scan code.
+        unsigned noVk=physicalKey(0xFF,0x73,false);
+        assert(roundTrip({{noVk,true},{noVk,false}},exact,positions));
+    }
+    // Keys the recorder can capture (e.g. laptop Fn/OEM keys reporting VK 0xFF) must survive save/reload.
+    for(unsigned vk:{0x07u,0xFFu}) {
+        Sequence recorded{{recordingKey(physicalKey(vk,0x63,false),true)}};
+        assert(parse(format(recorded))==recorded);
     }
     std::cout << "All key identity, parser, recorder, sequence, Windows-default and output-plan tests passed.\n";
 }

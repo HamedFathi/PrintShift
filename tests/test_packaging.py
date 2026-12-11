@@ -35,7 +35,8 @@ class ReleaseToolingTests(unittest.TestCase):
     def test_semver_and_prereleases(self):
         for version in ["1.0.0", "1.2.3-rc.1", "0.1.0-beta"]:
             self.assertEqual(validate_version(version), version)
-        for version in ["01.0.0", "1.0", "1.0.0-01", "1.0.0+local", "65536.0.0"]:
+        # Non-ASCII digits (fullwidth, Arabic-Indic) match \d but CMake's [0-9] rejects them.
+        for version in ["01.0.0", "1.0", "1.0.0-01", "1.0.0+local", "65536.0.0", "1.0.1\uff10", "1.0.0-rc.\u0661"]:
             with self.assertRaises(ValueError):
                 validate_version(version)
 
@@ -67,6 +68,8 @@ class ReleaseToolingTests(unittest.TestCase):
             output = Path(temp) / "release"
             assets = build_packages(binary, output, root)
             self.assertEqual(len(assets), 4)
+            # CRLF on Windows hosts breaks `sha256sum -c` ("'name'$'\\r': No such file").
+            self.assertNotIn(b"\r", (output / "SHA256SUMS.txt").read_bytes())
             verify_packages(output)
             with zipfile.ZipFile(output / "PrintShift-v1.0.0-source.zip") as archive:
                 self.assertIn("PrintShift-v1.0.0/.github/workflows/ci.yml", archive.namelist())

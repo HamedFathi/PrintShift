@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <vector>
@@ -34,5 +35,16 @@ inline std::vector<OutputStroke> outputStrokes(int target) {
     result.push_back({0x2C,false,true});
     if(output.modifier) result.push_back({output.modifier,false,output.extended});
     return result;
+}
+// Key-ups that undo the first `sent` strokes after a partial SendInput.
+inline std::vector<OutputStroke> releaseStrokes(const std::vector<OutputStroke>& strokes,size_t sent) {
+    std::vector<OutputStroke> up;
+    for(size_t i=std::min(sent,strokes.size());i-->0;) {
+        const auto& s=strokes[i];
+        bool released=false;
+        for(size_t j=i+1;j<sent && j<strokes.size();++j) released|=!strokes[j].down && strokes[j].key==s.key;
+        if(s.down && !released) up.push_back({s.key,false,s.extended});
+    }
+    return up;
 }
 }

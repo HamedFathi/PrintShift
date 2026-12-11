@@ -5,6 +5,8 @@
 #define _UNICODE
 #endif
 #include "../src/windows_capture_setting.hpp"
+#include "../src/single_instance.hpp"
+#include <sddl.h>
 #include <cassert>
 #include <iostream>
 #include <string>
@@ -28,10 +30,42 @@ public:
     ~TemporaryRegistryRoot() {
         if(key) RegCloseKey(key);
         RegDeleteTreeW(HKEY_CURRENT_USER,path_.c_str());
+        deleteIfEmpty(L"Software\\PrintShift\\Tests");
+        deleteIfEmpty(L"Software\\PrintShift");
+    }
+    // Remove parents created by the test only when nothing else (another run, values) uses them.
+    static void deleteIfEmpty(const wchar_t* path) {
+        HKEY parent=nullptr;
+        if(RegOpenKeyExW(HKEY_CURRENT_USER,path,0,KEY_READ,&parent)!=ERROR_SUCCESS) return;
+        DWORD subkeys=1,values=1;
+        const bool empty=RegQueryInfoKeyW(parent,nullptr,nullptr,nullptr,&subkeys,nullptr,nullptr,&values,
+            nullptr,nullptr,nullptr,nullptr)==ERROR_SUCCESS && !subkeys && !values;
+        RegCloseKey(parent);
+        if(empty) RegDeleteKeyW(HKEY_CURRENT_USER,path);
     }
 };
 
+void singleInstanceTests() {
+    const std::wstring name=L"Local\\PrintShift.Tests.Singleton-"+std::to_wstring(GetCurrentProcessId())+L"-"+std::to_wstring(GetTickCount64());
+    HANDLE first=nullptr,second=nullptr;
+    assert(ps::acquireInstance(name.c_str(),first)==ps::InstanceLock::Acquired && first);
+    assert(ps::acquireInstance(name.c_str(),second)==ps::InstanceLock::Running && !second);
+    CloseHandle(first);
+    // An elevated instance's mutex denies MUTEX_ALL_ACCESS to an unelevated launch; emulate with a SYNCHRONIZE-only DACL.
+    const std::wstring locked=name+L"-locked";
+    PSECURITY_DESCRIPTOR descriptor=nullptr;
+    assert(ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;0x100000;;;WD)",SDDL_REVISION_1,&descriptor,nullptr));
+    SECURITY_ATTRIBUTES attributes{sizeof(attributes),descriptor,FALSE};
+    HANDLE owner=CreateMutexW(&attributes,FALSE,locked.c_str());
+    assert(owner && GetLastError()!=ERROR_ALREADY_EXISTS);
+    LocalFree(descriptor);
+    assert(ps::acquireInstance(locked.c_str(),second)==ps::InstanceLock::Running && !second);
+    CloseHandle(owner);
+}
+
 int main() {
+    singleInstanceTests();
+    {
     TemporaryRegistryRoot root;
     const ps::WindowsCaptureSetting setting(root.key,L"Keyboard",defaultOn);
     const auto initial=setting.read();
@@ -83,5 +117,9 @@ int main() {
     assert(setting.set(true)==ERROR_SUCCESS);
     assert(setting.read().state==ps::CaptureSettingState::On);
     RegCloseKey(child);
+    }
+    HKEY leftover=nullptr;
+    // The temporary root must not leave an empty Software\\PrintShift\\Tests key in the user's registry.
+    assert(RegOpenKeyExW(HKEY_CURRENT_USER,L"Software\\PrintShift\\Tests",0,KEY_READ,&leftover)==ERROR_FILE_NOT_FOUND);
     std::cout << "Windows setting tests passed using an isolated temporary registry root.\n";
 }

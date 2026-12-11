@@ -105,7 +105,7 @@ def build_packages(binary: Path, output: Path, root: Path = ROOT) -> list[Path]:
     info.write_text(json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     assets = [portable, source, info]
     sums = output / "SHA256SUMS.txt"
-    sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in assets), encoding="utf-8")
+    sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in assets), encoding="utf-8", newline="\n")
     (output / "RELEASE_NOTES.md").write_text(notes, encoding="utf-8")
     verify_packages(output)
     return assets + [sums]

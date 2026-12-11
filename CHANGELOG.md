@@ -11,6 +11,14 @@ Versions follow Semantic Versioning. Release tags use a `v` prefix; `VERSION` do
 ### Fixed
 
 - On AltGr keyboard layouts, holding Right Alt no longer records or matches as `LCtrl+RAlt`; the synthetic Left Ctrl that Windows adds is ignored and follows its Right Alt.
+- A key that cancels a pending multi-step sequence can now start its own shortcut instead of being replayed.
+- Holding Shift with a keypad key while Num Lock is on no longer leaves Shift stuck and blocks every shortcut.
+- A replayed Pause key is no longer delivered as Num Lock.
+- Partial output failure releases keys in reverse order, so Alt/Win/Shift/Ctrl+Print Screen never degrades to a plain capture.
+- Recording LShift+RShift (or both Ctrl keys) with generic modifiers, and keys reporting virtual key 0xFF, now produces shortcuts that save and fire.
+- Overlap detection rejects more shortcut pairs that could match the same keys.
+- Starting PrintShift while an elevated copy runs now opens that copy instead of showing an error.
+- Release checksum files use LF line endings, and version validation accepts ASCII digits only.
 
 ## [1.0.0] - 2026-11-22
 

@@ -22,6 +22,7 @@
 #include "version.hpp"
 #include "windows_capture_setting.hpp"
 #include "outputs.hpp"
+#include "single_instance.hpp"
 
 namespace {
 constexpr wchar_t ClassName[]=L"PrintShift.Main.1";
@@ -153,12 +154,14 @@ bool elevated() {
     CloseHandle(token);return result;
 }
 // Blocks until the UAC prompt is answered: never call it while the keyboard hook is installed.
-bool launchElevated(const wchar_t* args) {
+constexpr wchar_t ElevatedFlag[]=L"--elevated";
+bool launchElevated(std::wstring args) {
+    args+=args.empty() ? ElevatedFlag : std::wstring(L" ")+ElevatedFlag; // marks a relaunch so it never loops
     std::vector<wchar_t> path(32768);
     DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
     if(n==0 || n>=path.size()) return false;
     SHELLEXECUTEINFOW info{};info.cbSize=sizeof(info);info.lpVerb=L"runas";info.lpFile=path.data();
-    info.lpParameters=args;info.nShow=SW_SHOWNORMAL;
+    info.lpParameters=args.c_str();info.nShow=SW_SHOWNORMAL;
     return ShellExecuteExW(&info)!=FALSE;
 }
 bool saveConfig() {
@@ -276,7 +279,7 @@ void cancelIfFocusChanged() {
 void resetGesture() { cancelIfFocusChanged();engine.reset();replay(); }
 INPUT keyboardInput(const KBDLLHOOKSTRUCT& k,bool down) {
     INPUT in{};in.type=INPUT_KEYBOARD;
-    if(k.scanCode && k.scanCode<=0xff) { in.ki.wScan=static_cast<WORD>(k.scanCode);in.ki.dwFlags=KEYEVENTF_SCANCODE; }
+    if(ps::replayByScan(k.vkCode,k.scanCode)) { in.ki.wScan=static_cast<WORD>(k.scanCode);in.ki.dwFlags=KEYEVENTF_SCANCODE; }
     else in.ki.wVk=static_cast<WORD>(k.vkCode);
     if(k.flags&LLKHF_EXTENDED) in.ki.dwFlags|=KEYEVENTF_EXTENDEDKEY;
     if(!down) in.ki.dwFlags|=KEYEVENTF_KEYUP;
@@ -284,19 +287,21 @@ INPUT keyboardInput(const KBDLLHOOKSTRUCT& k,bool down) {
 }
 void sendTarget(int target) {
     if(!ps::validOutput(target)) { PostMessageW(mainWindow,ErrorMessage,1,0);return; }
-    std::vector<INPUT> input;
-    for(const auto& stroke:ps::outputStrokes(target)) {
-        INPUT i{};i.type=INPUT_KEYBOARD;i.ki.wVk=static_cast<WORD>(stroke.key);i.ki.dwExtraInfo=InjectionTag;
-        i.ki.dwFlags=(stroke.down ? 0 : KEYEVENTF_KEYUP)|(stroke.extended ? KEYEVENTF_EXTENDEDKEY : 0);
-        input.push_back(i);
-    }
+    auto inputs=[](const std::vector<ps::OutputStroke>& strokes) {
+        std::vector<INPUT> input;
+        for(const auto& stroke:strokes) {
+            INPUT i{};i.type=INPUT_KEYBOARD;i.ki.wVk=static_cast<WORD>(stroke.key);i.ki.dwExtraInfo=InjectionTag;
+            i.ki.dwFlags=(stroke.down ? 0 : KEYEVENTF_KEYUP)|(stroke.extended ? KEYEVENTF_EXTENDEDKEY : 0);
+            input.push_back(i);
+        }
+        return input;
+    };
+    const auto strokes=ps::outputStrokes(target);
+    auto input=inputs(strokes);
     auto sent=SendInput(static_cast<UINT>(input.size()),input.data(),sizeof(INPUT));
     if(sent!=input.size()) {
-        // Best effort: release only output keys that may have been inserted.
-        std::vector<INPUT> up;
-        for(UINT i=0;i<sent;++i) if(!(input[i].ki.dwFlags&KEYEVENTF_KEYUP)) {
-            auto release=input[i];release.ki.dwFlags|=KEYEVENTF_KEYUP;up.push_back(release);
-        }
+        // Best effort: release only inserted keys still down, innermost first.
+        auto up=inputs(ps::releaseStrokes(strokes,sent));
         if(!up.empty()) SendInput(static_cast<UINT>(up.size()),up.data(),sizeof(INPUT));
         PostMessageW(mainWindow,ErrorMessage,1,0);
     } else PostMessageW(mainWindow,WM_APP+4,static_cast<WPARAM>(target),0);
@@ -311,7 +316,11 @@ LRESULT CALLBACK keyboardHook(int code,WPARAM w,LPARAM l) {
         // AltGr layouts add a synthetic LCtrl (scan 0x21D) before Right Alt. Keep it out of gestures
         // and let it share Right Alt's fate: passed, replayed with it, or dropped when a shortcut fires.
         if(!down && snapshotKeys.erase(VK_LCONTROL)) engine.physical.erase(VK_LCONTROL);
-        if(recording) return recordAwaitRelease ? CallNextHookEx(hook,code,w,l) : 1;
+        if(recording) {
+            if(!recordAwaitRelease) return 1;
+            if(engine.physical.empty()) recordAwaitRelease=false;
+            return CallNextHookEx(hook,code,w,l);
+        }
         cancelIfFocusChanged();
         if(buffered.empty()) {
             if(!down || (editorWindow && GetForegroundWindow()==editorWindow)) return CallNextHookEx(hook,code,w,l);
@@ -353,8 +362,16 @@ LRESULT CALLBACK keyboardHook(int code,WPARAM w,LPARAM l) {
     }
     auto decision=engine.event(vk,down,GetTickCount64());
     if(decision.kind==ps::Kind::Pass) {
-        if(!buffered.empty()) replay(); // an AltGr LCtrl whose Right Alt never arrived
-        return CallNextHookEx(hook,code,w,l);
+        if(buffered.empty()) return CallNextHookEx(hook,code,w,l);
+        // An AltGr LCtrl whose Right Alt never arrived: replay it ahead of this key, in order.
+        buffered.push_back(keyboardInput(k,down));replay();return 1;
+    }
+    if(decision.kind==ps::Kind::Restart) {
+        // Flush the abandoned gesture; a trailing AltGr LCtrl (sent by VK) belongs to this key.
+        auto split=buffered.end();
+        while(split!=buffered.begin() && std::prev(split)->ki.wVk==VK_LCONTROL) --split;
+        std::vector<INPUT> altGr(split,buffered.end());buffered.erase(split,buffered.end());
+        replay();buffered=std::move(altGr);
     }
     if(buffered.empty()) bufferedForeground=GetForegroundWindow();
     buffered.push_back(keyboardInput(k,down));
@@ -578,7 +595,7 @@ void toggleRunAsAdmin() {
     // Release the hook and single-instance lock so the elevated copy can start in our place.
     resetGesture();UnhookWindowsHookEx(hook);hook=nullptr;CloseHandle(singleton);singleton=nullptr;
     if(launchElevated(L"")) { DestroyWindow(mainWindow);return; }
-    singleton=CreateMutexW(nullptr,FALSE,L"Local\\PrintShift.Singleton.1");
+    ps::acquireInstance(L"Local\\PrintShift.Singleton.1",singleton);
     syncPhysical();hook=SetWindowsHookExW(WH_KEYBOARD_LL,keyboardHook,instance,0);
     if(!hook) { error(L"Windows could not reinstall the keyboard hook. PrintShift will exit.");DestroyWindow(mainWindow);return; }
     runAsAdmin=false;saveConfig();refreshList();
@@ -781,20 +798,20 @@ int nativeSmokeTest(HINSTANCE app) {
 int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR command,int show) {
     if(command && std::wstring(command)==L"--self-test") return nativeSmokeTest(app);
     instance=app;showMessage=RegisterWindowMessageW(L"PrintShift.ShowSettings.1");
-    singleton=CreateMutexW(nullptr,FALSE,L"Local\\PrintShift.Singleton.1");
-    if(!singleton) { error(L"Could not create the application instance.");return 1; }
-    if(GetLastError()==ERROR_ALREADY_EXISTS) {
+    const auto lock=ps::acquireInstance(L"Local\\PrintShift.Singleton.1",singleton);
+    if(lock==ps::InstanceLock::Failed) { error(L"Could not create the application instance.");return 1; }
+    if(lock==ps::InstanceLock::Running) {
         if(HWND other=FindWindowW(ClassName,nullptr)) { AllowSetForegroundWindow(ASFW_ANY);PostMessageW(other,showMessage,0,0); }
-        CloseHandle(singleton);return 0;
+        return 0;
     }
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
     loadConfig();
-    if(runAsAdmin && !elevated()) {
-        CloseHandle(singleton);
-        if(launchElevated(command)) return 0;
-        singleton=CreateMutexW(nullptr,FALSE,L"Local\\PrintShift.Singleton.1");
-        if(!singleton || GetLastError()==ERROR_ALREADY_EXISTS) { if(singleton) CloseHandle(singleton);return 0; }
+    // Skip when this is already the relaunch: with UAC off, "runas" may not elevate and would loop.
+    if(runAsAdmin && !elevated() && !(command && wcsstr(command,ElevatedFlag))) {
+        CloseHandle(singleton);singleton=nullptr;
+        if(launchElevated(command ? command : L"")) return 0;
+        if(ps::acquireInstance(L"Local\\PrintShift.Singleton.1",singleton)!=ps::InstanceLock::Acquired) return 0;
         lastStatus=L"Administrator start was cancelled. Elevated apps cannot use your shortcuts.";
     }
     activeIcon=loadAppIcon();inactiveIcon=loadAppIcon(true);
