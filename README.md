@@ -32,6 +32,8 @@ The executable is standalone. No .NET, Python, AutoHotkey, or installation is ne
 Get-FileHash .\PrintShift-v1.0.0-windows-x64.zip -Algorithm SHA256
 ```
 
+Shortcuts do not reach apps running as administrator (Task Manager, elevated terminals, installers) unless PrintShift is elevated too. Check **Run as administrator** in the settings window: PrintShift restarts through a UAC prompt and asks again each time it starts, including at sign-in. The title bar shows **(Administrator)** while elevated. Turning it off applies at the next start.
+
 Closing or minimizing the settings window keeps PrintShift in the tray. Use **Exit PrintShift** from the tray menu to stop it completely. Windows may place the icon in the hidden notification-icons area.
 
 ## Create a shortcut

@@ -6,6 +6,6 @@ Report vulnerabilities through this repository's private GitHub vulnerability re
 
 PrintShift uses a global keyboard hook and short-lived in-memory buffering to recognize explicitly configured gestures. It does not write typing logs, send telemetry, use the network, or install a driver. It writes its own settings and an opt-in per-user startup entry. The Windows Print Screen capture preference is changed only when the user explicitly clicks its separate checkbox; it is never changed on launch or exit.
 
-The application normally runs without elevation. Windows integrity boundaries and secure desktops are respected. Output events remain marked as injected; this project does not bypass application or operating-system input protections.
+The application runs without elevation unless the user enables the opt-in **Run as administrator** setting. Windows integrity boundaries and secure desktops are respected. Output events remain marked as injected; this project does not bypass application or operating-system input protections.
 
 CI actions are pinned, builds use read-only repository access, and only the release publication job receives `contents: write`. Binaries are unsigned; SHA-256 manifests detect accidental modification but are not an Authenticode signature or independent proof of publisher identity.

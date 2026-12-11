@@ -30,7 +30,7 @@ constexpr wchar_t RunKey[]=L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr UINT TrayMessage=WM_APP+1, RecordMessage=WM_APP+2, ErrorMessage=WM_APP+3;
 constexpr ULONG_PTR InjectionTag=0x50534846;
 enum Id { List=100,Add,Edit,Remove,GlobalEnable,Startup,StartHidden,Timeout,Hide,WindowsCapture,WindowsCaptureInfo,WindowsKeyboardSettings,
-    Shortcut=200,Output,RuleEnable,Record,Save,Cancel,EditorHelp,ExactModifiers,PhysicalPositions,KeyInfo,
+    RunAsAdmin=WindowsKeyboardSettings+1,Shortcut=200,Output,RuleEnable,Record,Save,Cancel,EditorHelp,ExactModifiers,PhysicalPositions,KeyInfo,
     TrayEnable=300,TraySettings,TrayExit };
 HINSTANCE instance;
 HWND mainWindow,editorWindow,listWindow,statusWindow;
@@ -44,6 +44,7 @@ HICON activeIcon,inactiveIcon;
 bool trayReady=false,startHidden=false,refreshing=false,recording=false,recordAwaitRelease=false;
 bool exactModifiers=true;
 bool physicalPositions=false;
+bool runAsAdmin=false;
 unsigned inspectedKey=0,inspectedVirtual=0;
 int editing=-1;
 ps::Engine engine;
@@ -145,12 +146,28 @@ bool setStartup(bool on) {
     }
     RegCloseKey(key);return result==ERROR_SUCCESS;
 }
+bool elevated() {
+    HANDLE token;TOKEN_ELEVATION e{};DWORD n=0;
+    if(!OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY,&token)) return false;
+    bool result=GetTokenInformation(token,TokenElevation,&e,sizeof(e),&n) && e.TokenIsElevated;
+    CloseHandle(token);return result;
+}
+// Blocks until the UAC prompt is answered: never call it while the keyboard hook is installed.
+bool launchElevated(const wchar_t* args) {
+    std::vector<wchar_t> path(32768);
+    DWORD n=GetModuleFileNameW(nullptr,path.data(),static_cast<DWORD>(path.size()));
+    if(n==0 || n>=path.size()) return false;
+    SHELLEXECUTEINFOW info{};info.cbSize=sizeof(info);info.lpVerb=L"runas";info.lpFile=path.data();
+    info.lpParameters=args;info.nShow=SW_SHOWNORMAL;
+    return ShellExecuteExW(&info)!=FALSE;
+}
 bool saveConfig() {
     if(configPath.empty()) { status(L"Settings could not be saved: no writable settings folder.");return false; }
     std::wstring content=L"\ufeff[General]\r\nVersion=3\r\nEnabled="+std::to_wstring(engine.enabled)+
         L"\r\nStartHidden="+std::to_wstring(startHidden)+L"\r\nTimeout="+std::to_wstring(engine.timeout)+
         L"\r\nExactModifiers="+std::to_wstring(exactModifiers)+
         L"\r\nPhysicalPositions="+std::to_wstring(physicalPositions)+
+        L"\r\nRunAsAdmin="+std::to_wstring(runAsAdmin)+
         L"\r\nCount="+std::to_wstring(engine.rules.size())+L"\r\n";
     for(size_t i=0;i<engine.rules.size();++i) {
         auto& r=engine.rules[i];
@@ -181,6 +198,7 @@ void loadConfig() {
     startHidden=GetPrivateProfileIntW(L"General",L"StartHidden",0,configPath.c_str())!=0;
     exactModifiers=GetPrivateProfileIntW(L"General",L"ExactModifiers",1,configPath.c_str())!=0;
     physicalPositions=GetPrivateProfileIntW(L"General",L"PhysicalPositions",0,configPath.c_str())!=0;
+    runAsAdmin=GetPrivateProfileIntW(L"General",L"RunAsAdmin",0,configPath.c_str())!=0;
     engine.timeout=std::clamp(GetPrivateProfileIntW(L"General",L"Timeout",1200,configPath.c_str()),300u,5000u);
     unsigned count=std::min(GetPrivateProfileIntW(L"General",L"Count",0,configPath.c_str()),64u);
     bool invalid=false;
@@ -258,7 +276,7 @@ void cancelIfFocusChanged() {
 void resetGesture() { cancelIfFocusChanged();engine.reset();replay(); }
 INPUT keyboardInput(const KBDLLHOOKSTRUCT& k,bool down) {
     INPUT in{};in.type=INPUT_KEYBOARD;
-    if(k.scanCode) { in.ki.wScan=static_cast<WORD>(k.scanCode);in.ki.dwFlags=KEYEVENTF_SCANCODE; }
+    if(k.scanCode && k.scanCode<=0xff) { in.ki.wScan=static_cast<WORD>(k.scanCode);in.ki.dwFlags=KEYEVENTF_SCANCODE; }
     else in.ki.wVk=static_cast<WORD>(k.vkCode);
     if(k.flags&LLKHF_EXTENDED) in.ki.dwFlags|=KEYEVENTF_EXTENDEDKEY;
     if(!down) in.ki.dwFlags|=KEYEVENTF_KEYUP;
@@ -289,6 +307,21 @@ LRESULT CALLBACK keyboardHook(int code,WPARAM w,LPARAM l) {
     if(k.flags&LLKHF_INJECTED) return CallNextHookEx(hook,code,w,l);
     bool down=w==WM_KEYDOWN || w==WM_SYSKEYDOWN;
     if(w!=WM_KEYDOWN && w!=WM_SYSKEYDOWN && w!=WM_KEYUP && w!=WM_SYSKEYUP) return CallNextHookEx(hook,code,w,l);
+    if(k.vkCode==VK_LCONTROL && (k.scanCode&0x200)) {
+        // AltGr layouts add a synthetic LCtrl (scan 0x21D) before Right Alt. Keep it out of gestures
+        // and let it share Right Alt's fate: passed, replayed with it, or dropped when a shortcut fires.
+        if(!down && snapshotKeys.erase(VK_LCONTROL)) engine.physical.erase(VK_LCONTROL);
+        if(recording) return recordAwaitRelease ? CallNextHookEx(hook,code,w,l) : 1;
+        cancelIfFocusChanged();
+        if(buffered.empty()) {
+            if(!down || (editorWindow && GetForegroundWindow()==editorWindow)) return CallNextHookEx(hook,code,w,l);
+            auto probe=engine;
+            if(probe.event(ps::physicalKey(VK_RMENU,0x38,true),true,GetTickCount64()).kind==ps::Kind::Pass)
+                return CallNextHookEx(hook,code,w,l);
+            bufferedForeground=GetForegroundWindow();
+        }
+        buffered.push_back(keyboardInput(k,down));return 1;
+    }
     bool extended=(k.flags&LLKHF_EXTENDED)!=0;
     unsigned vk=keyTracker.event(k.vkCode,k.scanCode,extended,down);
     if(!down) {
@@ -319,7 +352,10 @@ LRESULT CALLBACK keyboardHook(int code,WPARAM w,LPARAM l) {
         return CallNextHookEx(hook,code,w,l);
     }
     auto decision=engine.event(vk,down,GetTickCount64());
-    if(decision.kind==ps::Kind::Pass) return CallNextHookEx(hook,code,w,l);
+    if(decision.kind==ps::Kind::Pass) {
+        if(!buffered.empty()) replay(); // an AltGr LCtrl whose Right Alt never arrived
+        return CallNextHookEx(hook,code,w,l);
+    }
     if(buffered.empty()) bufferedForeground=GetForegroundWindow();
     buffered.push_back(keyboardInput(k,down));
     if(buffered.size()>512) { engine.reset();replay();return 1; }
@@ -372,6 +408,7 @@ void refreshList() {
     CheckDlgButton(mainWindow,GlobalEnable,engine.enabled ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(mainWindow,Startup,startupEnabled() ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(mainWindow,StartHidden,startHidden ? BST_CHECKED : BST_UNCHECKED);
+    CheckDlgButton(mainWindow,RunAsAdmin,runAsAdmin ? BST_CHECKED : BST_UNCHECKED);
     refreshing=false;updateTray();InvalidateRect(mainWindow,nullptr,FALSE);
     bool selected=ListView_GetNextItem(listWindow,-1,LVNI_SELECTED)>=0;
     EnableWindow(GetDlgItem(mainWindow,Edit),selected);EnableWindow(GetDlgItem(mainWindow,Remove),selected);
@@ -382,6 +419,7 @@ void layoutMain() {
     place(mainWindow,List,28,188,width-56,height-510);
     place(mainWindow,Add,28,height-308,100,34);place(mainWindow,Edit,138,height-308,100,34);place(mainWindow,Remove,248,height-308,100,34);
     place(mainWindow,Startup,28,height-256,320,28);place(mainWindow,StartHidden,28,height-222,320,28);
+    place(mainWindow,RunAsAdmin,360,height-256,200,28);
     place(mainWindow,Timeout,width-208,height-238,180,170);
     place(mainWindow,WindowsCapture,28,height-182,width-56,30);
     place(mainWindow,WindowsCaptureInfo,28,height-147,width-56,26);
@@ -532,6 +570,20 @@ void toggleGlobal() {
     if(saveConfig()) status(engine.enabled ? L"Shortcuts enabled." : L"Shortcuts disabled. Your keyboard works normally.");
     refreshList();
 }
+void toggleRunAsAdmin() {
+    runAsAdmin=IsDlgButtonChecked(mainWindow,RunAsAdmin)==BST_CHECKED;saveConfig();
+    if(!runAsAdmin || elevated()) {
+        status(runAsAdmin ? L"Already running as administrator." : L"Run as administrator turned off. Applies the next time PrintShift starts.");return;
+    }
+    // Release the hook and single-instance lock so the elevated copy can start in our place.
+    resetGesture();UnhookWindowsHookEx(hook);hook=nullptr;CloseHandle(singleton);singleton=nullptr;
+    if(launchElevated(L"")) { DestroyWindow(mainWindow);return; }
+    singleton=CreateMutexW(nullptr,FALSE,L"Local\\PrintShift.Singleton.1");
+    syncPhysical();hook=SetWindowsHookExW(WH_KEYBOARD_LL,keyboardHook,instance,0);
+    if(!hook) { error(L"Windows could not reinstall the keyboard hook. PrintShift will exit.");DestroyWindow(mainWindow);return; }
+    runAsAdmin=false;saveConfig();refreshList();
+    status(L"Administrator start was cancelled. PrintShift keeps running without elevation.");
+}
 void trayMenu() {
     HMENU menu=CreatePopupMenu();
     AppendMenuW(menu,MF_STRING|(engine.enabled ? MF_CHECKED : MF_UNCHECKED),TrayEnable,L"Enabled");
@@ -561,6 +613,7 @@ LRESULT CALLBACK mainProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
         control(hwnd,L"BUTTON",L"Remove",WS_TABSTOP,Remove,248,470,100,34);
         control(hwnd,L"BUTTON",L"Run when I sign in to Windows",WS_TABSTOP|BS_AUTOCHECKBOX,Startup,28,520,320,28);
         control(hwnd,L"BUTTON",L"Open in the notification area",WS_TABSTOP|BS_AUTOCHECKBOX,StartHidden,28,554,320,28);
+        control(hwnd,L"BUTTON",L"Run as administrator",WS_TABSTOP|BS_AUTOCHECKBOX,RunAsAdmin,360,520,200,28);
         HWND timeout=control(hwnd,L"COMBOBOX",L"",WS_TABSTOP|CBS_DROPDOWNLIST|WS_VSCROLL,Timeout,630,540,180,170);
         const unsigned choices[]={500,800,1200,1800,2500,4000,5000};int selected=0;
         for(unsigned choice:choices) {
@@ -618,6 +671,7 @@ LRESULT CALLBACK mainProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             if(!setStartup(on)) error(L"Could not update startup. Keep the executable in a stable folder with a path under 240 characters.");
             CheckDlgButton(hwnd,Startup,startupEnabled() ? BST_CHECKED : BST_UNCHECKED);return 0;
         }
+        case RunAsAdmin:toggleRunAsAdmin();return 0;
         case StartHidden:startHidden=IsDlgButtonChecked(hwnd,StartHidden)==BST_CHECKED;saveConfig();return 0;
         case WindowsCapture:toggleWindowsCaptureSetting();return 0;
         case WindowsKeyboardSettings: {
@@ -735,7 +789,15 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR command,int show) {
     }
     CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX controls{sizeof(controls),ICC_LISTVIEW_CLASSES|ICC_STANDARD_CLASSES};InitCommonControlsEx(&controls);
-    loadConfig();activeIcon=loadAppIcon();inactiveIcon=loadAppIcon(true);
+    loadConfig();
+    if(runAsAdmin && !elevated()) {
+        CloseHandle(singleton);
+        if(launchElevated(command)) return 0;
+        singleton=CreateMutexW(nullptr,FALSE,L"Local\\PrintShift.Singleton.1");
+        if(!singleton || GetLastError()==ERROR_ALREADY_EXISTS) { if(singleton) CloseHandle(singleton);return 0; }
+        lastStatus=L"Administrator start was cancelled. Elevated apps cannot use your shortcuts.";
+    }
+    activeIcon=loadAppIcon();inactiveIcon=loadAppIcon(true);
     taskbarCreated=RegisterWindowMessageW(L"TaskbarCreated");
     WNDCLASSEXW wc{};wc.cbSize=sizeof(wc);wc.hInstance=app;wc.lpfnWndProc=mainProc;
     wc.lpszClassName=ClassName;wc.hCursor=LoadCursorW(nullptr,IDC_ARROW);wc.hIcon=activeIcon;wc.hIconSm=activeIcon;
@@ -743,6 +805,12 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR command,int show) {
     mainWindow=CreateWindowExW(WS_EX_CONTROLPARENT,ClassName,L"PrintShift - Keyboard shortcuts",WS_OVERLAPPEDWINDOW,
         CW_USEDEFAULT,CW_USEDEFAULT,920,860,nullptr,nullptr,app,nullptr);
     if(!mainWindow) { error(L"Could not create the settings window.");CloseHandle(singleton);return 1; }
+    if(elevated()) {
+        SetWindowTextW(mainWindow,L"PrintShift - Keyboard shortcuts (Administrator)");
+        // Let unelevated Explorer and second instances still reach this window through UIPI.
+        ChangeWindowMessageFilterEx(mainWindow,showMessage,MSGFLT_ALLOW,nullptr);
+        ChangeWindowMessageFilterEx(mainWindow,taskbarCreated,MSGFLT_ALLOW,nullptr);
+    }
     // Size the initial client area in logical pixels on high-DPI monitors.
     RECT size{0,0,D(860),D(790)};AdjustWindowRectExForDpi(&size,WS_OVERLAPPEDWINDOW,FALSE,WS_EX_CONTROLPARENT,dpi);
     MONITORINFO monitor{};monitor.cbSize=sizeof(monitor);
@@ -767,5 +835,6 @@ int WINAPI wWinMain(HINSTANCE app,HINSTANCE,PWSTR command,int show) {
     if(titleFont) DeleteObject(titleFont);
     if(smallFont) DeleteObject(smallFont);
     DeleteObject(background);DestroyIcon(activeIcon);DestroyIcon(inactiveIcon);
-    CloseHandle(singleton);CoUninitialize();return result==-1 ? 1 : static_cast<int>(msg.wParam);
+    if(singleton) CloseHandle(singleton);
+    CoUninitialize();return result==-1 ? 1 : static_cast<int>(msg.wParam);
 }

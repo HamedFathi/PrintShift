@@ -9,7 +9,7 @@ Before opening a pull request:
 3. Describe observable behavior, test evidence, and remaining Windows/hardware limitations.
 4. Update user documentation for changed behavior. Add a changelog entry when preparing a versioned release.
 
-Do not add typing logs, telemetry, automatic elevation, keyboard drivers, or silent registry remapping. Startup is an explicit per-user option. Do not claim support for hardware events Windows never exposes.
+Do not add typing logs, telemetry, elevation other than the explicit opt-in **Run as administrator** setting, keyboard drivers, or silent registry remapping. Startup is an explicit per-user option. Do not claim support for hardware events Windows never exposes.
 
 The Windows Print Screen capture preference may be written only in response to an explicit user action. Test registry access through the helper's injectable temporary root/path; automated tests must not change the actual Windows preference.
 

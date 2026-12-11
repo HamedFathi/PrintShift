@@ -2,6 +2,16 @@
 
 Versions follow Semantic Versioning. Release tags use a `v` prefix; `VERSION` does not.
 
+## [1.0.1] - 2026-12-11
+
+### Added
+
+- Opt-in **Run as administrator** setting so shortcuts also work while an elevated app is in the foreground.
+
+### Fixed
+
+- On AltGr keyboard layouts, holding Right Alt no longer records or matches as `LCtrl+RAlt`; the synthetic Left Ctrl that Windows adds is ignored and follows its Right Alt.
+
 ## [1.0.0] - 2026-11-22
 
 ### Added
