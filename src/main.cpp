@@ -32,7 +32,7 @@ constexpr UINT TrayMessage=WM_APP+1, RecordMessage=WM_APP+2, ErrorMessage=WM_APP
 constexpr ULONG_PTR InjectionTag=0x50534846;
 enum Id { List=100,Add,Edit,Remove,GlobalEnable,Startup,StartHidden,Timeout,Hide,WindowsCapture,WindowsCaptureInfo,WindowsKeyboardSettings,
     RunAsAdmin=WindowsKeyboardSettings+1,Shortcut=200,Output,RuleEnable,Record,Save,Cancel,EditorHelp,ExactModifiers,PhysicalPositions,KeyInfo,
-    TrayEnable=300,TraySettings,TrayExit };
+    TrayEnable=300,TraySettings,TrayExit,TrayReset };
 HINSTANCE instance;
 HWND mainWindow,editorWindow,listWindow,statusWindow;
 HHOOK hook;
@@ -581,9 +581,23 @@ void openEditor(int selected) {
     stopRecord();EnableWindow(mainWindow,FALSE);ShowWindow(editorWindow,SW_SHOW);
     SetFocus(GetDlgItem(editorWindow,Shortcut));
 }
+// Windows calls the newest low-level hook first and silently drops slow ones, so reinstalling puts
+// PrintShift back ahead of keyboard apps started after it.
+bool reinstallHook() {
+    resetGesture();
+    if(hook) { UnhookWindowsHookEx(hook);hook=nullptr; }
+    syncPhysical();hook=SetWindowsHookExW(WH_KEYBOARD_LL,keyboardHook,instance,0);
+    if(!hook) { error(L"Windows could not reinstall the keyboard hook. PrintShift will exit.");DestroyWindow(mainWindow);return false; }
+    return true;
+}
+void resetHook() {
+    if(recording) stopRecord();
+    if(reinstallHook()) status(L"Keyboard hook reset. PrintShift now sees keys before apps started earlier.");
+}
 void toggleGlobal() {
     if(recording) stopRecord();
     resetGesture();engine.enabled=!engine.enabled;
+    if(engine.enabled && !reinstallHook()) return;
     if(saveConfig()) status(engine.enabled ? L"Shortcuts enabled." : L"Shortcuts disabled. Your keyboard works normally.");
     refreshList();
 }
@@ -596,14 +610,14 @@ void toggleRunAsAdmin() {
     resetGesture();UnhookWindowsHookEx(hook);hook=nullptr;CloseHandle(singleton);singleton=nullptr;
     if(launchElevated(L"")) { DestroyWindow(mainWindow);return; }
     ps::acquireInstance(L"Local\\PrintShift.Singleton.1",singleton);
-    syncPhysical();hook=SetWindowsHookExW(WH_KEYBOARD_LL,keyboardHook,instance,0);
-    if(!hook) { error(L"Windows could not reinstall the keyboard hook. PrintShift will exit.");DestroyWindow(mainWindow);return; }
+    if(!reinstallHook()) return;
     runAsAdmin=false;saveConfig();refreshList();
     status(L"Administrator start was cancelled. PrintShift keeps running without elevation.");
 }
 void trayMenu() {
     HMENU menu=CreatePopupMenu();
     AppendMenuW(menu,MF_STRING|(engine.enabled ? MF_CHECKED : MF_UNCHECKED),TrayEnable,L"Enabled");
+    AppendMenuW(menu,MF_STRING,TrayReset,L"Reset keyboard hook");
     AppendMenuW(menu,MF_STRING,TraySettings,L"Settings...");AppendMenuW(menu,MF_SEPARATOR,0,nullptr);
     AppendMenuW(menu,MF_STRING,TrayExit,L"Exit PrintShift");
     POINT p;GetCursorPos(&p);SetForegroundWindow(editorWindow ? editorWindow : mainWindow);
@@ -704,6 +718,7 @@ LRESULT CALLBACK mainProc(HWND hwnd,UINT msg,WPARAM w,LPARAM l) {
             return 0;
         case Hide:hideToTray();return 0;
         case TraySettings:showSettings();return 0;
+        case TrayReset:resetHook();return 0;
         case TrayExit:if(editorWindow) closeEditor();DestroyWindow(hwnd);return 0;
         }
         break;

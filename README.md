@@ -14,7 +14,7 @@ PrintShift is a small native Windows utility that turns a key, a chord, or a seq
 - **Optional physical key positions:** enable scan-code bindings plus the extended-key flag for OEM/international keys that share a virtual-key code. A live inspector displays the key name, VK code, and scan code received from Windows.
 - **Flexible gestures:** a single key, simultaneous non-modifier keys, repeated keys, or a multi-step sequence with shared modifiers held.
 - **Five native outputs:** Print Screen, Alt+Print Screen, Win+Print Screen, Shift+Print Screen, and Ctrl+Print Screen, sent through Windows `SendInput`.
-- **Quick control:** global enable switch, per-shortcut checkboxes, tray settings/enable/exit menu, and optional sign-in startup.
+- **Quick control:** global enable switch, per-shortcut checkboxes, tray settings/enable/reset/exit menu, and optional sign-in startup.
 - **Windows capture preference:** a strictly On/Off **Use the Print screen key to open screen capture** checkbox initialized from Windows, with state refresh and a Windows keyboard settings shortcut.
 - **Desktop integration:** DPI-aware native controls, single-instance handling, Explorer restart recovery, and lock/resume state reset.
 - **Private by design:** no network code, telemetry, typing log, or cloud account.
@@ -34,7 +34,7 @@ Get-FileHash .\PrintShift-v1.0.0-windows-x64.zip -Algorithm SHA256
 
 Shortcuts do not reach apps running as administrator (Task Manager, elevated terminals, installers) unless PrintShift is elevated too. Check **Run as administrator** in the settings window: PrintShift restarts through a UAC prompt and asks again each time it starts, including at sign-in. The title bar shows **(Administrator)** while elevated. Turning it off applies at the next start.
 
-Closing or minimizing the settings window keeps PrintShift in the tray. Use **Exit PrintShift** from the tray menu to stop it completely. Windows may place the icon in the hidden notification-icons area.
+Closing or minimizing the settings window keeps PrintShift in the tray. Use **Exit PrintShift** from the tray menu to stop it completely. Windows may place the icon in the hidden notification-icons area. If another keyboard app started later grabs a key PrintShift needs, choose **Reset keyboard hook** in the tray menu (or turn shortcuts off and on).
 
 ## Create a shortcut
 
@@ -146,6 +146,8 @@ Create the same assets used by CI:
 python scripts/package.py --binary build/Release/PrintShift.exe --output dist
 python scripts/package.py --verify-only --output dist
 ```
+
+`release.cmd` does everything in one step: a clean build, all tests, packaging and verification. It leaves a ready-to-run `dist\PrintShift.exe` and the shareable `dist\PrintShift-v<version>-windows-x64.zip`.
 
 Portable engine tests also run on Linux/macOS:
 

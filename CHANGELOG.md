@@ -2,6 +2,12 @@
 
 Versions follow Semantic Versioning. Release tags use a `v` prefix; `VERSION` does not.
 
+## [1.0.2] - 2026-12-21
+
+### Fixed
+
+- A keyboard app started after PrintShift (for example one that also uses Right Alt) no longer takes keys from it permanently: turning shortcuts on again, or **Reset keyboard hook** in the tray menu, reinstalls PrintShift's keyboard hook so it sees keys first again.
+
 ## [1.0.1] - 2026-12-11
 
 ### Added

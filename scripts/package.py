@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from version import ROOT, read_version
 
 ROOT_FILES = {"README.md", "LICENSE", "VERSION", "CHANGELOG.md", "CONTRIBUTING.md", "SECURITY.md",
-              "CMakeLists.txt", "CMakePresets.json", "build.cmd", "app.ico", ".gitignore", ".gitattributes", ".editorconfig"}
+              "CMakeLists.txt", "CMakePresets.json", "build.cmd", "release.cmd", "app.ico", ".gitignore", ".gitattributes", ".editorconfig"}
 SOURCE_DIRS = {"src", "tests", "scripts", "cmake", "docs", "assets", ".github"}
 
 
